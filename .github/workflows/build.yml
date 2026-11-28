@@ -1,1 +1,1748 @@
+name: Build APK
 
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+      - name: Create all project files
+        run: |
+          cat > .gitignore <<'TVPLAYER_EOF'
+          *.iml
+          .gradle/
+          build/
+          local.properties
+          .idea/
+          TVPLAYER_EOF
+          cat > README.md <<'TVPLAYER_EOF'
+          # TV Player - Videos, Music, Photos & Documents for Android TV
+
+          * Four sections: Videos, Music, Photos, Documents.
+          * Every item is a card with a preview picture: video frame, album art, photo thumbnail,
+            first page of a PDF, or the first lines of a document.
+          * Photos: full-screen viewer, left/right keys (or swipe) to change picture, OK = slideshow.
+          * Documents read inside the app: PDF, DOCX, XLSX, PPTX, ODT/ODS/ODP, TXT, CSV, MD, JSON, XML, LOG.
+            Other formats (DOC, XLS, PPT, RTF): press OK to open in another app.
+          * Remote control: arrows move/scroll, OK selects.
+
+          ## Documents permission
+          Android only lists documents if you give "all files" access. In the Documents tab choose
+          "Allow all files" and switch the permission on. If your TV has no such setting, use
+          "Browse files..." to pick a document yourself.
+
+          ## Get the APK from GitHub
+          See HOW-TO-BUILD.txt  (use build.yml as .github/workflows/build.yml).
+          TVPLAYER_EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'TVPLAYER_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.tvplayer"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.tvplayer"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes {
+                  release { isMinifyEnabled = false }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.recyclerview:recyclerview:1.3.2")
+              implementation("androidx.exifinterface:exifinterface:1.3.7")
+              implementation("androidx.media3:media3-exoplayer:1.3.1")
+              implementation("androidx.media3:media3-ui:1.3.1")
+          }
+          TVPLAYER_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'TVPLAYER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-feature android:name="android.software.leanback" android:required="false" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+              <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+              <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@drawable/banner"
+                  android:banner="@drawable/banner"
+                  android:label="@string/app_name"
+                  android:theme="@style/AppTheme"
+                  android:usesCleartextTraffic="true">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".PlayerActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:exported="false" />
+
+                  <activity
+                      android:name=".ImageViewerActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:exported="false" />
+
+                  <activity
+                      android:name=".DocumentActivity"
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:exported="false" />
+              </application>
+          </manifest>
+          TVPLAYER_EOF
+          mkdir -p app/src/main/java/com/example/tvplayer
+          cat > app/src/main/java/com/example/tvplayer/DocText.kt <<'TVPLAYER_EOF'
+          package com.example.tvplayer
+
+          import android.content.Context
+          import android.net.Uri
+          import android.util.Xml
+          import org.xmlpull.v1.XmlPullParser
+          import java.io.ByteArrayInputStream
+          import java.util.zip.ZipInputStream
+
+          /** Pulls readable text out of plain-text and Office / OpenDocument files. */
+          object DocText {
+
+              private val PLAIN = setOf("txt", "csv", "md", "json", "xml", "log")
+              private val ZIPPED = setOf("docx", "pptx", "xlsx", "odt", "ods", "odp")
+
+              fun supports(ext: String) = ext in PLAIN || ext in ZIPPED
+
+              fun extract(ctx: Context, uri: Uri, ext: String, maxChars: Int): String? {
+                  val text = when (ext) {
+                      in PLAIN -> readPlain(ctx, uri, maxChars)
+                      "docx" -> docx(ctx, uri, maxChars)
+                      "pptx" -> pptx(ctx, uri, maxChars)
+                      "xlsx" -> xlsx(ctx, uri, maxChars)
+                      "odt", "ods", "odp" -> odf(ctx, uri, maxChars)
+                      else -> return null
+                  }
+                  return if (text.length > maxChars) text.substring(0, maxChars) else text
+              }
+
+              private fun readPlain(ctx: Context, uri: Uri, max: Int): String {
+                  ctx.contentResolver.openInputStream(uri)?.use { ins ->
+                      val reader = ins.bufferedReader(Charsets.UTF_8)
+                      val buf = CharArray(8192)
+                      val sb = StringBuilder()
+                      while (sb.length < max) {
+                          val n = reader.read(buf, 0, minOf(buf.size, max - sb.length))
+                          if (n <= 0) break
+                          sb.append(buf, 0, n)
+                      }
+                      return sb.toString()
+                  }
+                  return ""
+              }
+
+              private fun entries(ctx: Context, uri: Uri, wanted: (String) -> Boolean): Map<String, ByteArray> {
+                  val map = LinkedHashMap<String, ByteArray>()
+                  ctx.contentResolver.openInputStream(uri)?.use { ins ->
+                      ZipInputStream(ins.buffered()).use { zip ->
+                          var e = zip.nextEntry
+                          while (e != null) {
+                              if (wanted(e.name)) map[e.name] = zip.readBytes()
+                              e = zip.nextEntry
+                          }
+                      }
+                  }
+                  return map
+              }
+
+              private fun parser(bytes: ByteArray): XmlPullParser =
+                  Xml.newPullParser().also { it.setInput(ByteArrayInputStream(bytes), null) }
+
+              private fun numKey(name: String): Int =
+                  Regex("(\\d+)\\.xml$").find(name)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+
+              // ---------- DOCX ----------
+              private fun docx(ctx: Context, uri: Uri, max: Int): String {
+                  val bytes = entries(ctx, uri) { it == "word/document.xml" }["word/document.xml"] ?: return ""
+                  val p = parser(bytes)
+                  val sb = StringBuilder()
+                  var inT = false
+                  var ev = p.eventType
+                  while (ev != XmlPullParser.END_DOCUMENT && sb.length < max) {
+                      when (ev) {
+                          XmlPullParser.START_TAG -> when (p.name) {
+                              "w:t" -> inT = true
+                              "w:tab" -> sb.append('\t')
+                              "w:br" -> sb.append('\n')
+                          }
+                          XmlPullParser.END_TAG -> when (p.name) {
+                              "w:t" -> inT = false
+                              "w:p" -> sb.append('\n')
+                          }
+                          XmlPullParser.TEXT -> if (inT) sb.append(p.text)
+                      }
+                      ev = p.next()
+                  }
+                  return sb.toString()
+              }
+
+              // ---------- PPTX ----------
+              private fun pptx(ctx: Context, uri: Uri, max: Int): String {
+                  val map = entries(ctx, uri) { it.startsWith("ppt/slides/slide") && it.endsWith(".xml") }
+                  val sb = StringBuilder()
+                  for (name in map.keys.sortedBy { numKey(it) }) {
+                      if (sb.length >= max) break
+                      sb.append("--- Slide ").append(numKey(name)).append(" ---\n")
+                      val p = parser(map.getValue(name))
+                      var inT = false
+                      var ev = p.eventType
+                      while (ev != XmlPullParser.END_DOCUMENT && sb.length < max) {
+                          when (ev) {
+                              XmlPullParser.START_TAG -> if (p.name == "a:t") inT = true
+                              XmlPullParser.END_TAG -> when (p.name) {
+                                  "a:t" -> inT = false
+                                  "a:p" -> sb.append('\n')
+                              }
+                              XmlPullParser.TEXT -> if (inT) sb.append(p.text)
+                          }
+                          ev = p.next()
+                      }
+                      sb.append('\n')
+                  }
+                  return sb.toString()
+              }
+
+              // ---------- XLSX ----------
+              private fun colIndex(ref: String): Int {
+                  var c = 0
+                  for (ch in ref) {
+                      if (ch in 'A'..'Z') c = c * 26 + (ch - 'A' + 1) else break
+                  }
+                  return c - 1
+              }
+
+              private fun xlsx(ctx: Context, uri: Uri, max: Int): String {
+                  val map = entries(ctx, uri) {
+                      it == "xl/sharedStrings.xml" || (it.startsWith("xl/worksheets/sheet") && it.endsWith(".xml"))
+                  }
+                  val shared = ArrayList<String>()
+                  map["xl/sharedStrings.xml"]?.let { bytes ->
+                      val p = parser(bytes)
+                      val cur = StringBuilder()
+                      var inT = false
+                      var ev = p.eventType
+                      while (ev != XmlPullParser.END_DOCUMENT) {
+                          when (ev) {
+                              XmlPullParser.START_TAG -> when (p.name) {
+                                  "si" -> cur.setLength(0)
+                                  "t" -> inT = true
+                              }
+                              XmlPullParser.END_TAG -> when (p.name) {
+                                  "t" -> inT = false
+                                  "si" -> shared.add(cur.toString())
+                              }
+                              XmlPullParser.TEXT -> if (inT) cur.append(p.text)
+                          }
+                          ev = p.next()
+                      }
+                  }
+
+                  val sb = StringBuilder()
+                  for (name in map.keys.filter { it.startsWith("xl/worksheets/") }.sortedBy { numKey(it) }) {
+                      if (sb.length >= max) break
+                      sb.append("--- Sheet ").append(numKey(name)).append(" ---\n")
+                      val p = parser(map.getValue(name))
+                      var type = ""
+                      var col = 0
+                      var lastCol = -1
+                      var inV = false
+                      var inT = false
+                      var rows = 0
+                      val cell = StringBuilder()
+                      var ev = p.eventType
+                      while (ev != XmlPullParser.END_DOCUMENT && sb.length < max && rows < 300) {
+                          when (ev) {
+                              XmlPullParser.START_TAG -> when (p.name) {
+                                  "row" -> lastCol = -1
+                                  "c" -> {
+                                      type = p.getAttributeValue(null, "t") ?: ""
+                                      col = colIndex(p.getAttributeValue(null, "r") ?: "")
+                                      cell.setLength(0)
+                                  }
+                                  "v" -> inV = true
+                                  "t" -> inT = true
+                              }
+                              XmlPullParser.TEXT -> if (inV || inT) cell.append(p.text)
+                              XmlPullParser.END_TAG -> when (p.name) {
+                                  "v" -> inV = false
+                                  "t" -> inT = false
+                                  "c" -> {
+                                      val value = if (type == "s")
+                                          shared.getOrNull(cell.toString().trim().toIntOrNull() ?: -1) ?: ""
+                                      else cell.toString()
+                                      val target = if (col >= 0) col else lastCol + 1
+                                      val tabs = if (lastCol < 0) target else target - lastCol
+                                      repeat(maxOf(tabs, 0)) { sb.append('\t') }
+                                      sb.append(value)
+                                      lastCol = target
+                                  }
+                                  "row" -> { sb.append('\n'); rows++ }
+                              }
+                          }
+                          ev = p.next()
+                      }
+                      sb.append('\n')
+                  }
+                  return sb.toString()
+              }
+
+              // ---------- ODT / ODS / ODP ----------
+              private fun odf(ctx: Context, uri: Uri, max: Int): String {
+                  val bytes = entries(ctx, uri) { it == "content.xml" }["content.xml"] ?: return ""
+                  val p = parser(bytes)
+                  val sb = StringBuilder()
+                  var tableDepth = 0
+                  var ev = p.eventType
+                  while (ev != XmlPullParser.END_DOCUMENT && sb.length < max) {
+                      when (ev) {
+                          XmlPullParser.START_TAG -> when (p.name) {
+                              "table:table" -> tableDepth++
+                              "text:tab" -> sb.append('\t')
+                              "text:line-break" -> sb.append('\n')
+                          }
+                          XmlPullParser.END_TAG -> when (p.name) {
+                              "table:table" -> tableDepth--
+                              "text:p", "text:h" -> sb.append(if (tableDepth > 0) ' ' else '\n')
+                              "table:table-cell" -> sb.append('\t')
+                              "table:table-row" -> sb.append('\n')
+                          }
+                          XmlPullParser.TEXT -> sb.append(p.text)
+                      }
+                      ev = p.next()
+                  }
+                  return sb.toString()
+              }
+          }
+          TVPLAYER_EOF
+          mkdir -p app/src/main/java/com/example/tvplayer
+          cat > app/src/main/java/com/example/tvplayer/DocumentActivity.kt <<'TVPLAYER_EOF'
+          package com.example.tvplayer
+
+          import android.content.ActivityNotFoundException
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.pdf.PdfRenderer
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.ParcelFileDescriptor
+          import android.view.KeyEvent
+          import android.view.LayoutInflater
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.ImageView
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.recyclerview.widget.LinearLayoutManager
+          import androidx.recyclerview.widget.RecyclerView
+
+          class DocumentActivity : AppCompatActivity() {
+
+              private lateinit var uri: Uri
+              private var name = "Document"
+              private var ext = ""
+              private lateinit var scroll: ScrollView
+              private lateinit var docText: TextView
+              private lateinit var pages: RecyclerView
+              private lateinit var docTitle: TextView
+              private var pfd: ParcelFileDescriptor? = null
+              private var renderer: PdfRenderer? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_document)
+                  uri = intent.data ?: run { finish(); return }
+                  name = intent.getStringExtra("name") ?: "Document"
+                  ext = (intent.getStringExtra("ext") ?: "").lowercase()
+
+                  docTitle = findViewById(R.id.docTitle)
+                  scroll = findViewById(R.id.scroll)
+                  docText = findViewById(R.id.docText)
+                  pages = findViewById(R.id.pages)
+                  docTitle.text = name
+                  findViewById<Button>(R.id.btnExternal).setOnClickListener { openExternal() }
+
+                  when {
+                      ext == "pdf" -> showPdf()
+                      DocText.supports(ext) -> showText()
+                      else -> {
+                          docText.text = getString(R.string.doc_unsupported, ext.uppercase())
+                      }
+                  }
+              }
+
+              // ---------- text-like documents ----------
+              private fun showText() {
+                  docText.text = getString(R.string.loading)
+                  Thread {
+                      val t = try {
+                          DocText.extract(this, uri, ext, 300_000)
+                      } catch (e: Throwable) {
+                          null
+                      }
+                      runOnUiThread {
+                          if (isFinishing || isDestroyed) return@runOnUiThread
+                          docText.text = if (t.isNullOrBlank()) getString(R.string.doc_empty) else t
+                      }
+                  }.start()
+              }
+
+              // ---------- PDF ----------
+              private fun showPdf() {
+                  try {
+                      val fd = contentResolver.openFileDescriptor(uri, "r")
+                          ?: throw IllegalStateException("no fd")
+                      pfd = fd
+                      val r = PdfRenderer(fd)
+                      renderer = r
+                      scroll.visibility = View.GONE
+                      pages.visibility = View.VISIBLE
+                      pages.layoutManager = LinearLayoutManager(this)
+                      pages.adapter = PdfAdapter(r, minOf(resources.displayMetrics.widthPixels, 1200))
+                      docTitle.text = "$name  (${r.pageCount} pages)"
+                  } catch (e: Throwable) {
+                      docText.text = getString(R.string.doc_unsupported, "PDF")
+                  }
+              }
+
+              private class PdfAdapter(
+                  private val renderer: PdfRenderer,
+                  private val widthPx: Int
+              ) : RecyclerView.Adapter<PdfAdapter.VH>() {
+
+                  class VH(v: View) : RecyclerView.ViewHolder(v) {
+                      val img: ImageView = v.findViewById(R.id.page)
+                  }
+
+                  override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) =
+                      VH(LayoutInflater.from(parent.context).inflate(R.layout.item_page, parent, false))
+
+                  override fun onBindViewHolder(holder: VH, position: Int) {
+                      try {
+                          val page = renderer.openPage(position)
+                          try {
+                              val h = (widthPx.toFloat() * page.height / page.width).toInt().coerceAtLeast(1)
+                              val bmp = Bitmap.createBitmap(widthPx, h, Bitmap.Config.ARGB_8888)
+                              bmp.eraseColor(Color.WHITE)
+                              page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                              holder.img.setImageBitmap(bmp)
+                          } finally {
+                              page.close()
+                          }
+                      } catch (e: Throwable) {
+                          holder.img.setImageDrawable(null)
+                      }
+                  }
+
+                  override fun onViewRecycled(holder: VH) {
+                      holder.img.setImageDrawable(null)
+                  }
+
+                  override fun getItemCount() = renderer.pageCount
+              }
+
+              // ---------- other apps ----------
+              private fun openExternal() {
+                  val mime = contentResolver.getType(uri) ?: "*/*"
+                  val view = Intent(Intent.ACTION_VIEW).apply {
+                      setDataAndType(uri, mime)
+                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  }
+                  try {
+                      startActivity(Intent.createChooser(view, name))
+                  } catch (e: ActivityNotFoundException) {
+                      Toast.makeText(this, R.string.no_app_for_file, Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              // ---------- remote control ----------
+              private fun scrollPage(dir: Int, factor: Float) {
+                  val dy = (resources.displayMetrics.heightPixels * factor).toInt() * dir
+                  if (pages.visibility == View.VISIBLE) pages.smoothScrollBy(0, dy)
+                  else scroll.smoothScrollBy(0, dy)
+              }
+
+              override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean = when (keyCode) {
+                  KeyEvent.KEYCODE_DPAD_DOWN -> { scrollPage(1, 0.5f); true }
+                  KeyEvent.KEYCODE_DPAD_UP -> { scrollPage(-1, 0.5f); true }
+                  KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT -> { scrollPage(1, 0.9f); true }
+                  KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_DPAD_LEFT -> { scrollPage(-1, 0.9f); true }
+                  KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> { openExternal(); true }
+                  else -> super.onKeyDown(keyCode, event)
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  try { renderer?.close() } catch (e: Throwable) { }
+                  try { pfd?.close() } catch (e: Throwable) { }
+              }
+          }
+          TVPLAYER_EOF
+          mkdir -p app/src/main/java/com/example/tvplayer
+          cat > app/src/main/java/com/example/tvplayer/ImageViewerActivity.kt <<'TVPLAYER_EOF'
+          package com.example.tvplayer
+
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Matrix
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.GestureDetector
+          import android.view.KeyEvent
+          import android.view.MotionEvent
+          import android.view.WindowManager
+          import android.widget.ImageView
+          import android.widget.TextView
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.exifinterface.media.ExifInterface
+
+          class ImageViewerActivity : AppCompatActivity() {
+
+              private lateinit var img: ImageView
+              private lateinit var caption: TextView
+              private var items: List<MediaFile> = emptyList()
+              private var index = 0
+              private var slideshow = false
+              private var gen = 0
+              private val handler = Handler(Looper.getMainLooper())
+              private val nextRunnable = Runnable { if (slideshow) move(1) }
+              private lateinit var detector: GestureDetector
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  setContentView(R.layout.activity_image)
+                  img = findViewById(R.id.image)
+                  caption = findViewById(R.id.caption)
+
+                  items = Session.items
+                  if (items.isEmpty()) {
+                      finish()
+                      return
+                  }
+                  index = intent.getIntExtra("index", 0).coerceIn(0, items.size - 1)
+
+                  detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+                      override fun onDown(e: MotionEvent): Boolean = true
+                      override fun onFling(
+                          e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float
+                      ): Boolean {
+                          move(if (velocityX < 0) 1 else -1)
+                          return true
+                      }
+                      override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                          toggleSlideshow()
+                          return true
+                      }
+                  })
+                  show()
+              }
+
+              private fun move(d: Int) {
+                  if (items.isEmpty()) return
+                  index = (index + d + items.size) % items.size
+                  show()
+              }
+
+              private fun toggleSlideshow() {
+                  slideshow = !slideshow
+                  if (slideshow) show() else {
+                      handler.removeCallbacks(nextRunnable)
+                      updateCaption()
+                  }
+              }
+
+              private fun updateCaption() {
+                  val item = items[index]
+                  caption.text = "${index + 1}/${items.size}   ${item.title}" +
+                      if (slideshow) "   [Slideshow ON - OK to stop]" else "   [OK = start slideshow]"
+              }
+
+              private fun show() {
+                  handler.removeCallbacks(nextRunnable)
+                  val g = ++gen
+                  updateCaption()
+                  val uri = items[index].uri
+                  Thread {
+                      val bmp = decode(uri)
+                      runOnUiThread {
+                          if (g != gen || isFinishing || isDestroyed) return@runOnUiThread
+                          if (bmp != null) img.setImageBitmap(bmp) else caption.text = getString(R.string.cannot_open)
+                          if (slideshow) handler.postDelayed(nextRunnable, 4000)
+                      }
+                  }.start()
+              }
+
+              private fun decode(uri: Uri): Bitmap? {
+                  return try {
+                      val cr = contentResolver
+                      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                      cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                      val max = 2048
+                      var sample = 1
+                      while (bounds.outWidth / sample > max || bounds.outHeight / sample > max) sample *= 2
+                      val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                      val bmp: Bitmap = cr.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                          ?: return null
+                      val orientation = try {
+                          cr.openInputStream(uri)?.use {
+                              ExifInterface(it).getAttributeInt(
+                                  ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
+                              )
+                          } ?: ExifInterface.ORIENTATION_NORMAL
+                      } catch (t: Throwable) {
+                          ExifInterface.ORIENTATION_NORMAL
+                      }
+                      val m = Matrix()
+                      when (orientation) {
+                          ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f)
+                          ExifInterface.ORIENTATION_ROTATE_180 -> m.postRotate(180f)
+                          ExifInterface.ORIENTATION_ROTATE_270 -> m.postRotate(270f)
+                          ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.postScale(-1f, 1f)
+                          ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.postScale(1f, -1f)
+                          else -> return bmp
+                      }
+                      Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                  } catch (t: Throwable) {
+                      null
+                  }
+              }
+
+              override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean = when (keyCode) {
+                  KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_NEXT -> { move(1); true }
+                  KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_PREVIOUS -> { move(-1); true }
+                  KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+                  KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> { toggleSlideshow(); true }
+                  else -> super.onKeyDown(keyCode, event)
+              }
+
+              override fun onTouchEvent(event: MotionEvent): Boolean =
+                  detector.onTouchEvent(event) || super.onTouchEvent(event)
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  handler.removeCallbacks(nextRunnable)
+              }
+          }
+          TVPLAYER_EOF
+          mkdir -p app/src/main/java/com/example/tvplayer
+          cat > app/src/main/java/com/example/tvplayer/MainActivity.kt <<'TVPLAYER_EOF'
+          package com.example.tvplayer
+
+          import android.Manifest
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Environment
+          import android.provider.OpenableColumns
+          import android.provider.Settings
+          import android.view.View
+          import android.widget.Button
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+          import androidx.recyclerview.widget.GridLayoutManager
+          import androidx.recyclerview.widget.RecyclerView
+          import java.util.Locale
+
+          class MainActivity : AppCompatActivity() {
+
+              private var kind = Kind.VIDEO
+              private var items: List<MediaFile> = emptyList()
+              private var loadGen = 0
+
+              private lateinit var adapter: MediaAdapter
+              private lateinit var empty: TextView
+              private lateinit var tabs: Map<Kind, Button>
+              private lateinit var btnBrowse: Button
+              private lateinit var btnAllFiles: Button
+
+              private val permissionLauncher =
+                  registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { refresh() }
+
+              private val openDocument =
+                  registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                      if (uri != null) openPicked(uri)
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  empty = findViewById(R.id.empty)
+                  btnBrowse = findViewById(R.id.btnBrowse)
+                  btnAllFiles = findViewById(R.id.btnAllFiles)
+                  tabs = mapOf(
+                      Kind.VIDEO to findViewById<Button>(R.id.btnVideos),
+                      Kind.MUSIC to findViewById<Button>(R.id.btnMusic),
+                      Kind.PHOTO to findViewById<Button>(R.id.btnPhotos),
+                      Kind.DOCUMENT to findViewById<Button>(R.id.btnDocs)
+                  )
+                  for ((k, b) in tabs) b.setOnClickListener { kind = k; refresh() }
+                  btnBrowse.setOnClickListener { openDocument.launch(arrayOf("*/*")) }
+                  btnAllFiles.setOnClickListener { requestAllFiles() }
+
+                  val dm = resources.displayMetrics
+                  val span = maxOf(2, (dm.widthPixels / dm.density / 210f).toInt())
+                  adapter = MediaAdapter { index -> open(index) }
+                  findViewById<RecyclerView>(R.id.list).apply {
+                      layoutManager = GridLayoutManager(this@MainActivity, span)
+                      adapter = this@MainActivity.adapter
+                  }
+
+                  val missing = neededPermissions().filter {
+                      ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+                  }
+                  if (missing.isNotEmpty()) permissionLauncher.launch(missing.toTypedArray())
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun neededPermissions(): Array<String> =
+                  if (Build.VERSION.SDK_INT >= 33)
+                      arrayOf(
+                          Manifest.permission.READ_MEDIA_VIDEO,
+                          Manifest.permission.READ_MEDIA_AUDIO,
+                          Manifest.permission.READ_MEDIA_IMAGES
+                      )
+                  else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+
+              private fun hasMediaPermission() = neededPermissions().all {
+                  ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+              }
+
+              private fun needsAllFiles() =
+                  Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()
+
+              private fun requestAllFiles() {
+                  try {
+                      startActivity(
+                          Intent(
+                              Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                              Uri.parse("package:$packageName")
+                          )
+                      )
+                  } catch (e: Exception) {
+                      try {
+                          startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                      } catch (e2: Exception) {
+                          Toast.makeText(this, R.string.all_files_unavailable, Toast.LENGTH_LONG).show()
+                      }
+                  }
+              }
+
+              private fun refresh() {
+                  tabs.forEach { (k, b) -> b.isSelected = (k == kind) }
+                  btnBrowse.visibility = if (kind == Kind.DOCUMENT) View.VISIBLE else View.GONE
+                  btnAllFiles.visibility =
+                      if (kind == Kind.DOCUMENT && needsAllFiles()) View.VISIBLE else View.GONE
+
+                  val gen = ++loadGen
+                  val k = kind
+                  if (!hasMediaPermission()) {
+                      items = emptyList()
+                      adapter.submit(items)
+                      empty.text = getString(R.string.need_permission)
+                      empty.visibility = View.VISIBLE
+                      return
+                  }
+                  Thread {
+                      val list = MediaRepository.load(this, k)
+                      runOnUiThread {
+                          if (gen != loadGen || isFinishing) return@runOnUiThread
+                          items = list
+                          adapter.submit(list)
+                          empty.text = getString(
+                              if (k == Kind.DOCUMENT) R.string.no_documents else R.string.no_media
+                          )
+                          empty.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+                      }
+                  }.start()
+              }
+
+              private fun open(index: Int) {
+                  if (index < 0 || index >= items.size) return
+                  val item = items[index]
+                  Session.items = items
+                  when (item.kind) {
+                      Kind.VIDEO, Kind.MUSIC -> startActivity(
+                          Intent(this, PlayerActivity::class.java)
+                              .putExtra("index", index)
+                              .putExtra("video", item.kind == Kind.VIDEO)
+                      )
+                      Kind.PHOTO -> startActivity(
+                          Intent(this, ImageViewerActivity::class.java).putExtra("index", index)
+                      )
+                      Kind.DOCUMENT -> openDocumentActivity(item.uri, item.title + "." + item.ext, item.ext)
+                  }
+              }
+
+              private fun openDocumentActivity(uri: Uri, name: String, ext: String) {
+                  startActivity(Intent(this, DocumentActivity::class.java).apply {
+                      data = uri
+                      putExtra("name", name)
+                      putExtra("ext", ext)
+                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  })
+              }
+
+              private fun openPicked(uri: Uri) {
+                  var name = "Document"
+                  contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                      if (c.moveToFirst()) name = c.getString(0) ?: name
+                  }
+                  val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                  openDocumentActivity(uri, name, ext)
+              }
+          }
+          TVPLAYER_EOF
+          mkdir -p app/src/main/java/com/example/tvplayer
+          cat > app/src/main/java/com/example/tvplayer/MediaAdapter.kt <<'TVPLAYER_EOF'
+          package com.example.tvplayer
+
+          import android.view.LayoutInflater
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.ImageView
+          import android.widget.TextView
+          import androidx.recyclerview.widget.RecyclerView
+
+          class MediaAdapter(
+              private val onClick: (Int) -> Unit
+          ) : RecyclerView.Adapter<MediaAdapter.VH>() {
+
+              private var items: List<MediaFile> = emptyList()
+
+              class VH(v: View) : RecyclerView.ViewHolder(v) {
+                  val thumb: ImageView = v.findViewById(R.id.thumb)
+                  val badge: TextView = v.findViewById(R.id.badge)
+                  val title: TextView = v.findViewById(R.id.title)
+                  val subtitle: TextView = v.findViewById(R.id.subtitle)
+              }
+
+              fun submit(list: List<MediaFile>) {
+                  items = list
+                  notifyDataSetChanged()
+              }
+
+              override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH =
+                  VH(LayoutInflater.from(parent.context).inflate(R.layout.item_card, parent, false))
+
+              override fun onBindViewHolder(holder: VH, position: Int) {
+                  val item = items[position]
+                  holder.title.text = item.title
+                  holder.subtitle.text = item.subtitle
+                  holder.badge.text = item.badge
+                  holder.badge.visibility = if (item.badge.isEmpty()) View.GONE else View.VISIBLE
+                  Thumbs.load(holder.itemView.context, item, holder.thumb)
+                  holder.itemView.setOnClickListener { onClick(holder.bindingAdapterPosition) }
+              }
+
+              override fun getItemCount() = items.size
+          }
+          TVPLAYER_EOF
+          mkdir -p app/src/main/java/com/example/tvplayer
+          cat > app/src/main/java/com/example/tvplayer/MediaRepository.kt <<'TVPLAYER_EOF'
+          package com.example.tvplayer
+
+          import android.content.ContentUris
+          import android.content.Context
+          import android.net.Uri
+          import android.provider.MediaStore
+          import java.util.Locale
+
+          object MediaRepository {
+
+              val DOC_EXTS = listOf(
+                  "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+                  "txt", "csv", "odt", "ods", "odp", "rtf", "md", "json", "xml", "log"
+              )
+
+              fun load(context: Context, kind: Kind): List<MediaFile> {
+                  val collection: Uri
+                  val projection = arrayListOf(
+                      MediaStore.MediaColumns._ID,
+                      MediaStore.MediaColumns.DISPLAY_NAME,
+                      MediaStore.MediaColumns.SIZE
+                  )
+                  var selection: String? = null
+                  var args: Array<String>? = null
+                  val order: String
+                  var hasDuration = false
+
+                  when (kind) {
+                      Kind.VIDEO -> {
+                          collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                          projection.add(MediaStore.Video.Media.DURATION)
+                          hasDuration = true
+                          order = "${MediaStore.MediaColumns.DATE_ADDED} DESC"
+                      }
+                      Kind.MUSIC -> {
+                          collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                          projection.add(MediaStore.Audio.Media.DURATION)
+                          hasDuration = true
+                          order = "${MediaStore.MediaColumns.DISPLAY_NAME} ASC"
+                      }
+                      Kind.PHOTO -> {
+                          collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                          order = "${MediaStore.MediaColumns.DATE_ADDED} DESC"
+                      }
+                      else -> {
+                          collection = MediaStore.Files.getContentUri("external")
+                          selection = DOC_EXTS.joinToString(" OR ") { "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?" }
+                          args = DOC_EXTS.map { "%.$it" }.toTypedArray()
+                          order = "${MediaStore.MediaColumns.DISPLAY_NAME} ASC"
+                      }
+                  }
+
+                  val result = mutableListOf<MediaFile>()
+                  try {
+                      context.contentResolver.query(
+                          collection, projection.toTypedArray(), selection, args, order
+                      )?.use { c ->
+                          val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                          val nameCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                          val sizeCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+                          val durCol = if (hasDuration) c.getColumnIndex("duration") else -1
+                          while (c.moveToNext()) {
+                              val name = c.getString(nameCol) ?: continue
+                              val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                              val uri = ContentUris.withAppendedId(collection, c.getLong(idCol))
+                              val badge = if (durCol >= 0) formatDuration(c.getLong(durCol)) else ext.uppercase(Locale.ROOT)
+                              result += MediaFile(
+                                  title = name.substringBeforeLast('.'),
+                                  subtitle = formatSize(c.getLong(sizeCol)),
+                                  badge = badge,
+                                  uri = uri,
+                                  kind = kind,
+                                  ext = ext
+                              )
+                          }
+                      }
+                  } catch (e: Exception) {
+                      // permission missing or provider problem: return what we have
+                  }
+                  return result
+              }
+
+              private fun formatDuration(ms: Long): String {
+                  val s = ms / 1000
+                  val h = s / 3600
+                  val m = (s % 3600) / 60
+                  val sec = s % 60
+                  return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, sec)
+                  else String.format(Locale.US, "%d:%02d", m, sec)
+              }
+
+              private fun formatSize(bytes: Long): String = when {
+                  bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / 1048576.0)
+                  bytes >= 1024L -> String.format(Locale.US, "%d KB", bytes / 1024)
+                  else -> "$bytes B"
+              }
+          }
+          TVPLAYER_EOF
+          mkdir -p app/src/main/java/com/example/tvplayer
+          cat > app/src/main/java/com/example/tvplayer/Models.kt <<'TVPLAYER_EOF'
+          package com.example.tvplayer
+
+          import android.net.Uri
+
+          enum class Kind(val label: String) {
+              VIDEO("Videos"), MUSIC("Music"), PHOTO("Photos"), DOCUMENT("Documents")
+          }
+
+          data class MediaFile(
+              val title: String,
+              val subtitle: String,
+              val badge: String,
+              val uri: Uri,
+              val kind: Kind,
+              val ext: String
+          )
+
+          /** Holds the list currently shown so viewers/players can step through it. */
+          object Session {
+              var items: List<MediaFile> = emptyList()
+          }
+          TVPLAYER_EOF
+          mkdir -p app/src/main/java/com/example/tvplayer
+          cat > app/src/main/java/com/example/tvplayer/PlayerActivity.kt <<'TVPLAYER_EOF'
+          package com.example.tvplayer
+
+          import android.graphics.drawable.BitmapDrawable
+          import android.os.Bundle
+          import android.view.KeyEvent
+          import android.view.WindowManager
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.media3.common.MediaItem
+          import androidx.media3.common.MediaMetadata
+          import androidx.media3.common.Player
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.ui.PlayerView
+
+          class PlayerActivity : AppCompatActivity() {
+
+              private var player: ExoPlayer? = null
+              private lateinit var playerView: PlayerView
+              private var isVideo = true
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  setContentView(R.layout.activity_player)
+                  playerView = findViewById(R.id.playerView)
+                  isVideo = intent.getBooleanExtra("video", true)
+                  if (!isVideo) playerView.controllerShowTimeoutMs = 0 // keep controls visible for music
+              }
+
+              override fun onStart() {
+                  super.onStart()
+                  val files = Session.items
+                  if (files.isEmpty()) {
+                      finish()
+                      return
+                  }
+                  val index = intent.getIntExtra("index", 0).coerceIn(0, files.size - 1)
+
+                  val items = files.map { f ->
+                      MediaItem.Builder()
+                          .setUri(f.uri)
+                          .setMediaMetadata(MediaMetadata.Builder().setTitle(f.title).build())
+                          .build()
+                  }
+                  val p = ExoPlayer.Builder(this).build()
+                  player = p
+                  playerView.player = p
+                  if (!isVideo) {
+                      p.addListener(object : Player.Listener {
+                          override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                              showArt(p.currentMediaItemIndex)
+                          }
+                      })
+                      showArt(index)
+                  }
+                  p.setMediaItems(items, index, 0L)
+                  p.prepare()
+                  p.playWhenReady = true
+              }
+
+              private fun showArt(i: Int) {
+                  val files = Session.items
+                  if (i < 0 || i >= files.size) return
+                  Thumbs.loadAsync(this, files[i]) { bmp ->
+                      if (!isDestroyed) playerView.defaultArtwork = BitmapDrawable(resources, bmp)
+                  }
+              }
+
+              // Lets the remote's D-pad and media keys control the player
+              override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+                  playerView.dispatchKeyEvent(event) || super.dispatchKeyEvent(event)
+
+              override fun onStop() {
+                  super.onStop()
+                  playerView.player = null
+                  player?.release()
+                  player = null
+              }
+          }
+          TVPLAYER_EOF
+          mkdir -p app/src/main/java/com/example/tvplayer
+          cat > app/src/main/java/com/example/tvplayer/Thumbs.kt <<'TVPLAYER_EOF'
+          package com.example.tvplayer
+
+          import android.content.ContentUris
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Typeface
+          import android.graphics.pdf.PdfRenderer
+          import android.media.MediaMetadataRetriever
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.MediaStore
+          import android.util.LruCache
+          import android.util.Size
+          import android.widget.ImageView
+          import java.util.Locale
+          import java.util.concurrent.Executors
+
+          /** Creates and caches the preview picture shown on every card in the grid. */
+          object Thumbs {
+
+              private const val W = 480
+              private const val H = 360
+
+              private val cache = object : LruCache<String, Bitmap>(
+                  ((Runtime.getRuntime().maxMemory() / 1024) / 8).toInt()
+              ) {
+                  override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+              }
+              private val pool = Executors.newFixedThreadPool(3)
+              private val main = Handler(Looper.getMainLooper())
+
+              fun load(ctx: Context, item: MediaFile, view: ImageView) {
+                  val key = item.uri.toString()
+                  view.tag = key
+                  val cached = cache.get(key)
+                  if (cached != null) {
+                      view.setImageBitmap(cached)
+                      return
+                  }
+                  view.setImageDrawable(null)
+                  loadAsync(ctx, item) { bmp -> if (view.tag == key) view.setImageBitmap(bmp) }
+              }
+
+              fun loadAsync(ctx: Context, item: MediaFile, callback: (Bitmap) -> Unit) {
+                  val key = item.uri.toString()
+                  val cached = cache.get(key)
+                  if (cached != null) {
+                      callback(cached)
+                      return
+                  }
+                  val app = ctx.applicationContext
+                  pool.execute {
+                      val bmp = try { create(app, item) } catch (t: Throwable) { null } ?: placeholder(item)
+                      cache.put(key, bmp)
+                      main.post { callback(bmp) }
+                  }
+              }
+
+              private fun create(ctx: Context, item: MediaFile): Bitmap? = when (item.kind) {
+                  Kind.DOCUMENT -> docPreview(ctx, item)
+                  Kind.MUSIC -> audioArt(ctx, item.uri)
+                  Kind.VIDEO -> mediaThumb(ctx, item, true) ?: videoFrame(ctx, item.uri)
+                  Kind.PHOTO -> mediaThumb(ctx, item, false) ?: decodeSampled(ctx, item.uri)
+              }
+
+              // ---------- photos & videos ----------
+              @Suppress("DEPRECATION")
+              private fun mediaThumb(ctx: Context, item: MediaFile, video: Boolean): Bitmap? {
+                  val cr = ctx.contentResolver
+                  return try {
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          cr.loadThumbnail(item.uri, Size(W, H), null)
+                      } else {
+                          val id = ContentUris.parseId(item.uri)
+                          if (video) MediaStore.Video.Thumbnails.getThumbnail(
+                              cr, id, MediaStore.Video.Thumbnails.MINI_KIND, null
+                          ) else MediaStore.Images.Thumbnails.getThumbnail(
+                              cr, id, MediaStore.Images.Thumbnails.MINI_KIND, null
+                          )
+                      }
+                  } catch (t: Throwable) {
+                      null
+                  }
+              }
+
+              private fun videoFrame(ctx: Context, uri: Uri): Bitmap? {
+                  val r = MediaMetadataRetriever()
+                  return try {
+                      r.setDataSource(ctx, uri)
+                      r.getFrameAtTime(1_000_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                  } catch (t: Throwable) {
+                      null
+                  } finally {
+                      try { r.release() } catch (t: Throwable) { }
+                  }
+              }
+
+              private fun decodeSampled(ctx: Context, uri: Uri): Bitmap? = try {
+                  val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                  ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                  var sample = 1
+                  while (bounds.outWidth / sample > W * 2 || bounds.outHeight / sample > H * 2) sample *= 2
+                  val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                  ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+              } catch (t: Throwable) {
+                  null
+              }
+
+              // ---------- music ----------
+              private fun audioArt(ctx: Context, uri: Uri): Bitmap? {
+                  val r = MediaMetadataRetriever()
+                  return try {
+                      r.setDataSource(ctx, uri)
+                      val pic = r.embeddedPicture
+                      if (pic != null) BitmapFactory.decodeByteArray(pic, 0, pic.size) else null
+                  } catch (t: Throwable) {
+                      null
+                  } finally {
+                      try { r.release() } catch (t: Throwable) { }
+                  }
+              }
+
+              // ---------- documents ----------
+              private fun docPreview(ctx: Context, item: MediaFile): Bitmap {
+                  if (item.ext == "pdf") {
+                      val pdf = pdfTop(ctx, item.uri)
+                      if (pdf != null) return pdf
+                  }
+                  val text = try { DocText.extract(ctx, item.uri, item.ext, 700) } catch (t: Throwable) { null }
+                  return drawPage(item.ext, text)
+              }
+
+              private fun pdfTop(ctx: Context, uri: Uri): Bitmap? {
+                  return try {
+                      val pfd = ctx.contentResolver.openFileDescriptor(uri, "r") ?: return null
+                      val renderer = PdfRenderer(pfd)
+                      try {
+                          if (renderer.pageCount == 0) return null
+                          val page = renderer.openPage(0)
+                          try {
+                              val h = (W.toFloat() * page.height / page.width).toInt().coerceAtLeast(1)
+                              val full = Bitmap.createBitmap(W, h, Bitmap.Config.ARGB_8888)
+                              full.eraseColor(Color.WHITE)
+                              page.render(full, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                              val out = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
+                              val c = Canvas(out)
+                              c.drawColor(Color.WHITE)
+                              c.drawBitmap(full, 0f, 0f, null)
+                              out
+                          } finally {
+                              page.close()
+                          }
+                      } finally {
+                          renderer.close()
+                          pfd.close()
+                      }
+                  } catch (t: Throwable) {
+                      null
+                  }
+              }
+
+              private fun extColor(ext: String): Int = when (ext) {
+                  "pdf" -> 0xFFD32F2F.toInt()
+                  "doc", "docx", "odt", "rtf" -> 0xFF1565C0.toInt()
+                  "xls", "xlsx", "ods", "csv" -> 0xFF2E7D32.toInt()
+                  "ppt", "pptx", "odp" -> 0xFFE65100.toInt()
+                  else -> 0xFF616161.toInt()
+              }
+
+              private fun drawPage(ext: String, text: String?): Bitmap {
+                  val b = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
+                  val c = Canvas(b)
+                  c.drawColor(Color.WHITE)
+                  val band = Paint().apply { color = extColor(ext) }
+                  c.drawRect(0f, 0f, W.toFloat(), 44f, band)
+                  val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      color = Color.WHITE
+                      textSize = 26f
+                      typeface = Typeface.DEFAULT_BOLD
+                  }
+                  c.drawText(ext.uppercase(Locale.ROOT), 16f, 32f, tp)
+
+                  val lines = text?.lines()
+                      ?.map { it.replace(Regex("\\s+"), " ").trim() }
+                      ?.filter { it.isNotEmpty() }
+                      ?.take(13) ?: emptyList()
+
+                  if (lines.isEmpty()) {
+                      tp.color = extColor(ext)
+                      tp.textSize = 90f
+                      tp.textAlign = Paint.Align.CENTER
+                      c.drawText(ext.uppercase(Locale.ROOT), W / 2f, 230f, tp)
+                  } else {
+                      val lp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                          color = Color.DKGRAY
+                          textSize = 17f
+                      }
+                      var y = 72f
+                      for (l in lines) {
+                          c.drawText(l.take(40), 16f, y, lp)
+                          y += 22f
+                      }
+                  }
+                  return b
+              }
+
+              // ---------- fallback ----------
+              private fun placeholder(item: MediaFile): Bitmap {
+                  if (item.kind == Kind.DOCUMENT) return drawPage(item.ext, null)
+                  val (color, label) = when (item.kind) {
+                      Kind.VIDEO -> 0xFF283593.toInt() to "VIDEO"
+                      Kind.MUSIC -> 0xFF6A1B9A.toInt() to "MUSIC"
+                      else -> 0xFF00695C.toInt() to "PHOTO"
+                  }
+                  val b = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
+                  val c = Canvas(b)
+                  c.drawColor(color)
+                  val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      this.color = Color.WHITE
+                      textSize = 64f
+                      typeface = Typeface.DEFAULT_BOLD
+                      textAlign = Paint.Align.CENTER
+                  }
+                  c.drawText(label, W / 2f, H / 2f + 22f, p)
+                  return b
+              }
+          }
+          TVPLAYER_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/banner.xml <<'TVPLAYER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="320dp"
+              android:height="180dp"
+              android:viewportWidth="320"
+              android:viewportHeight="180">
+              <path android:fillColor="#1A237E" android:pathData="M0,0h320v180h-320z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M135,60 L135,120 L195,90 Z" />
+          </vector>
+          TVPLAYER_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/focus_bg.xml <<'TVPLAYER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <selector xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:state_focused="true">
+                  <shape android:shape="rectangle">
+                      <solid android:color="#3D5AFE" />
+                      <corners android:radius="10dp" />
+                  </shape>
+              </item>
+              <item android:state_selected="true">
+                  <shape android:shape="rectangle">
+                      <solid android:color="#00796B" />
+                      <corners android:radius="10dp" />
+                  </shape>
+              </item>
+              <item>
+                  <shape android:shape="rectangle">
+                      <solid android:color="#2A2A2A" />
+                      <corners android:radius="10dp" />
+                  </shape>
+              </item>
+          </selector>
+          TVPLAYER_EOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/activity_document.xml <<'TVPLAYER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#121212"
+              android:orientation="vertical">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:gravity="center_vertical"
+                  android:orientation="horizontal"
+                  android:padding="12dp">
+
+                  <TextView
+                      android:id="@+id/docTitle"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:ellipsize="end"
+                      android:singleLine="true"
+                      android:textColor="#FFFFFF"
+                      android:textSize="18sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginEnd="12dp"
+                      android:text="@string/doc_hint"
+                      android:textColor="#9E9E9E"
+                      android:textSize="12sp" />
+
+                  <Button
+                      android:id="@+id/btnExternal"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:background="@drawable/focus_bg"
+                      android:focusable="false"
+                      android:padding="10dp"
+                      android:text="@string/open_with"
+                      android:textColor="#FFFFFF" />
+              </LinearLayout>
+
+              <FrameLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_weight="1">
+
+                  <ScrollView
+                      android:id="@+id/scroll"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent"
+                      android:focusable="false">
+
+                      <TextView
+                          android:id="@+id/docText"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:lineSpacingExtra="4dp"
+                          android:padding="24dp"
+                          android:textColor="#EEEEEE"
+                          android:textSize="20sp" />
+                  </ScrollView>
+
+                  <androidx.recyclerview.widget.RecyclerView
+                      android:id="@+id/pages"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent"
+                      android:focusable="false"
+                      android:visibility="gone" />
+              </FrameLayout>
+          </LinearLayout>
+          TVPLAYER_EOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/activity_image.xml <<'TVPLAYER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#000000">
+
+              <ImageView
+                  android:id="@+id/image"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent"
+                  android:contentDescription="@null"
+                  android:scaleType="fitCenter" />
+
+              <TextView
+                  android:id="@+id/caption"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_gravity="bottom"
+                  android:background="#99000000"
+                  android:ellipsize="end"
+                  android:padding="12dp"
+                  android:singleLine="true"
+                  android:textColor="#FFFFFF"
+                  android:textSize="16sp" />
+          </FrameLayout>
+          TVPLAYER_EOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/activity_main.xml <<'TVPLAYER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#121212"
+              android:orientation="vertical"
+              android:padding="24dp">
+
+              <TextView
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="@string/app_name"
+                  android:textColor="#FFFFFF"
+                  android:textSize="26sp"
+                  android:textStyle="bold" />
+
+              <HorizontalScrollView
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="12dp"
+                  android:scrollbars="none">
+
+                  <LinearLayout
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:orientation="horizontal">
+
+                      <Button
+                          android:id="@+id/btnVideos"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:background="@drawable/focus_bg"
+                          android:padding="14dp"
+                          android:text="@string/videos"
+                          android:textColor="#FFFFFF" />
+
+                      <Button
+                          android:id="@+id/btnMusic"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:layout_marginStart="12dp"
+                          android:background="@drawable/focus_bg"
+                          android:padding="14dp"
+                          android:text="@string/music"
+                          android:textColor="#FFFFFF" />
+
+                      <Button
+                          android:id="@+id/btnPhotos"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:layout_marginStart="12dp"
+                          android:background="@drawable/focus_bg"
+                          android:padding="14dp"
+                          android:text="@string/photos"
+                          android:textColor="#FFFFFF" />
+
+                      <Button
+                          android:id="@+id/btnDocs"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:layout_marginStart="12dp"
+                          android:background="@drawable/focus_bg"
+                          android:padding="14dp"
+                          android:text="@string/documents"
+                          android:textColor="#FFFFFF" />
+
+                      <Button
+                          android:id="@+id/btnBrowse"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:layout_marginStart="28dp"
+                          android:background="@drawable/focus_bg"
+                          android:padding="14dp"
+                          android:text="@string/browse_files"
+                          android:textColor="#FFFFFF"
+                          android:visibility="gone" />
+
+                      <Button
+                          android:id="@+id/btnAllFiles"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:layout_marginStart="12dp"
+                          android:background="@drawable/focus_bg"
+                          android:padding="14dp"
+                          android:text="@string/allow_all_files"
+                          android:textColor="#FFFFFF"
+                          android:visibility="gone" />
+                  </LinearLayout>
+              </HorizontalScrollView>
+
+              <TextView
+                  android:id="@+id/empty"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="20dp"
+                  android:textColor="#BBBBBB"
+                  android:textSize="16sp"
+                  android:visibility="gone" />
+
+              <androidx.recyclerview.widget.RecyclerView
+                  android:id="@+id/list"
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_marginTop="12dp"
+                  android:layout_weight="1"
+                  android:clipToPadding="false" />
+
+              <TextView
+                  android:id="@+id/footer"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="10dp"
+                  android:gravity="center"
+                  android:text="@string/footer"
+                  android:textColor="#9E9E9E"
+                  android:textSize="14sp" />
+          </LinearLayout>
+          TVPLAYER_EOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/activity_player.xml <<'TVPLAYER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <androidx.media3.ui.PlayerView xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
+              android:id="@+id/playerView"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#000000"
+              app:show_buffering="when_playing"
+              app:use_controller="true" />
+          TVPLAYER_EOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/item_card.xml <<'TVPLAYER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:layout_margin="6dp"
+              android:background="@drawable/focus_bg"
+              android:clickable="true"
+              android:focusable="true"
+              android:orientation="vertical"
+              android:padding="4dp">
+
+              <FrameLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="140dp">
+
+                  <ImageView
+                      android:id="@+id/thumb"
+                      android:layout_width="match_parent"
+                      android:layout_height="match_parent"
+                      android:background="#1E1E1E"
+                      android:contentDescription="@null"
+                      android:scaleType="centerCrop" />
+
+                  <TextView
+                      android:id="@+id/badge"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_gravity="bottom|end"
+                      android:layout_margin="6dp"
+                      android:background="#B3000000"
+                      android:paddingStart="6dp"
+                      android:paddingTop="2dp"
+                      android:paddingEnd="6dp"
+                      android:paddingBottom="2dp"
+                      android:textColor="#FFFFFF"
+                      android:textSize="12sp" />
+              </FrameLayout>
+
+              <TextView
+                  android:id="@+id/title"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginStart="4dp"
+                  android:layout_marginTop="6dp"
+                  android:ellipsize="end"
+                  android:maxLines="2"
+                  android:minLines="2"
+                  android:textColor="#FFFFFF"
+                  android:textSize="14sp" />
+
+              <TextView
+                  android:id="@+id/subtitle"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginStart="4dp"
+                  android:layout_marginBottom="4dp"
+                  android:singleLine="true"
+                  android:textColor="#BBBBBB"
+                  android:textSize="12sp" />
+          </LinearLayout>
+          TVPLAYER_EOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/item_page.xml <<'TVPLAYER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <ImageView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:id="@+id/page"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:layout_marginBottom="8dp"
+              android:adjustViewBounds="true"
+              android:background="#FFFFFF"
+              android:contentDescription="@null"
+              android:scaleType="fitCenter" />
+          TVPLAYER_EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'TVPLAYER_EOF'
+          <resources>
+              <string name="app_name">TV Player</string>
+              <string name="videos">Videos</string>
+              <string name="music">Music</string>
+              <string name="photos">Photos</string>
+              <string name="documents">Documents</string>
+              <string name="browse_files">Browse files...</string>
+              <string name="allow_all_files">Allow all files</string>
+              <string name="open_with">Open with...</string>
+              <string name="doc_hint">OK = open in another app</string>
+              <string name="loading">Loading...</string>
+              <string name="doc_empty">No readable text found in this file.</string>
+              <string name="doc_unsupported">%1$s files cannot be shown inside this app.\n\nPress OK (or tap \"Open with...\") to open it in another app on your device.</string>
+              <string name="no_app_for_file">No app on this device can open this file.</string>
+              <string name="cannot_open">Cannot open this picture.</string>
+              <string name="no_media">Nothing found on this device.</string>
+              <string name="no_documents">No documents found.\n\nIf \"Allow all files\" is shown above, select it and turn the permission on. You can also use \"Browse files...\" to pick a document yourself.</string>
+              <string name="need_permission">Media permission is needed to list your files. Close the app and open it again, then choose Allow.</string>
+              <string name="all_files_unavailable">This device has no all-files setting. Use \"Browse files...\" instead.</string>
+              <string name="footer">App prepared by Mr.Ganesh Eknath Raykar</string>
+          </resources>
+          TVPLAYER_EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/themes.xml <<'TVPLAYER_EOF'
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.NoActionBar">
+                  <item name="android:windowBackground">#121212</item>
+              </style>
+          </resources>
+          TVPLAYER_EOF
+          cat > build.gradle.kts <<'TVPLAYER_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          TVPLAYER_EOF
+          cat > gradle.properties <<'TVPLAYER_EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          TVPLAYER_EOF
+          cat > settings.gradle.kts <<'TVPLAYER_EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "TvPlayer"
+          include(":app")
+          TVPLAYER_EOF
+      - name: Build debug APK
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tv-player-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
