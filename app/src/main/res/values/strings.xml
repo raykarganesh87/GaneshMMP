@@ -1,1 +1,21 @@
-
+<resources>
+    <string name="app_name">TV Player</string>
+    <string name="videos">Videos</string>
+    <string name="music">Music</string>
+    <string name="photos">Photos</string>
+    <string name="documents">Documents</string>
+    <string name="browse_files">Browse files...</string>
+    <string name="allow_all_files">Allow all files</string>
+    <string name="open_with">Open with...</string>
+    <string name="doc_hint">OK = open in another app</string>
+    <string name="loading">Loading...</string>
+    <string name="doc_empty">No readable text found in this file.</string>
+    <string name="doc_unsupported">%1$s files cannot be shown inside this app.\n\nPress OK (or tap \"Open with...\") to open it in another app on your device.</string>
+    <string name="no_app_for_file">No app on this device can open this file.</string>
+    <string name="cannot_open">Cannot open this picture.</string>
+    <string name="no_media">Nothing found on this device.</string>
+    <string name="no_documents">No documents found.\n\nIf \"Allow all files\" is shown above, select it and turn the permission on. You can also use \"Browse files...\" to pick a document yourself.</string>
+    <string name="need_permission">Media permission is needed to list your files. Close the app and open it again, then choose Allow.</string>
+    <string name="all_files_unavailable">This device has no all-files setting. Use \"Browse files...\" instead.</string>
+    <string name="footer">App prepared by Mr.Ganesh Eknath Raykar</string>
+</resources>
