@@ -1,0 +1,7 @@
+EASIEST (works from a phone, no folder upload needed)
+1. Open your GitHub repository -> open  .github/workflows/build.yml  -> pencil (edit) icon.
+   (If it does not exist: Add file -> Create new file, type  .github/workflows/build.yml  as the name.)
+2. Delete everything in the editor, then paste the full text of  build.yml  (or BUILD-WORKFLOW-build.yml) from this folder.
+   This single file contains the whole app and builds it.
+3. Commit changes. Open Actions -> Build APK, wait for the green tick.
+4. Download "tv-player-debug-apk" from the run page; unzip it to get app-debug.apk.
