@@ -13,7 +13,10 @@ data class MediaFile(
     val uri: Uri,
     val kind: Kind,
     val ext: String
-)
+) {
+    /** Real file name including the extension. */
+    fun fileName(): String = if (ext.isEmpty()) title else "$title.$ext"
+}
 
 /** Holds the list currently shown so viewers/players can step through it. */
 object Session {
