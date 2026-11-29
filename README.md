@@ -6,6 +6,9 @@
 * Photos: full-screen viewer, left/right keys (or swipe) to change picture, OK = slideshow.
 * Documents read inside the app: PDF, DOCX, XLSX, PPTX, ODT/ODS/ODP, TXT, CSV, MD, JSON, XML, LOG.
   Other formats (DOC, XLS, PPT, RTF): press OK to open in another app.
+* File options on every file: long-press OK (or press MENU on the remote, or long-press on a touch screen)
+  -> Select / Rename / Delete. "Select" starts multi-select: tick several files, then Select all,
+  Rename (one file), Delete, or Cancel. Android may show its own "Allow ... to delete/modify?" box - choose Allow.
 * Remote control: arrows move/scroll, OK selects.
 
 ## Documents permission
