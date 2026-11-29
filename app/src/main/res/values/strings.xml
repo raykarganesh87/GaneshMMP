@@ -18,4 +18,21 @@
     <string name="need_permission">Media permission is needed to list your files. Close the app and open it again, then choose Allow.</string>
     <string name="all_files_unavailable">This device has no all-files setting. Use \"Browse files...\" instead.</string>
     <string name="footer">App prepared by Mr.Ganesh Eknath Raykar</string>
+    <string name="select">Select</string>
+    <string name="select_all">Select all</string>
+    <string name="deselect_all">Deselect all</string>
+    <string name="rename">Rename</string>
+    <string name="delete">Delete</string>
+    <string name="cancel">Cancel</string>
+    <string name="n_selected">%1$d selected</string>
+    <string name="menu_hint">Long-press OK (or press MENU) on any file: Select, Rename, Delete</string>
+    <string name="select_one_to_rename">Select exactly one file to rename.</string>
+    <string name="nothing_selected">Nothing is selected.</string>
+    <string name="bad_name">The name is empty or contains characters that are not allowed.</string>
+    <string name="renamed">Renamed.</string>
+    <string name="rename_failed">Could not rename this file. For documents, turn on \"Allow all files\" first.</string>
+    <string name="confirm_delete">Delete %1$d item(s)? This cannot be undone.</string>
+    <string name="delete_result">Deleted %1$d of %2$d.</string>
+    <string name="delete_hint">For documents, turn on \"Allow all files\" first.</string>
+    <string name="op_cancelled">Cancelled.</string>
 </resources>
